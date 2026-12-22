@@ -30,19 +30,16 @@ class BackupEngine:
             "channels": 0,
             "messages": 0,
             "attachments": 0,
+            "roles": 0,
+            "overwrites": 0,
             "failed": 0
         }
 
         await self.bot.db.execute(
             """
             INSERT INTO backups (
-                backup_id,
-                guild_id,
-                guild_name,
-                created_at,
-                status,
-                total_channels,
-                total_messages,
+                backup_id, guild_id, guild_name, created_at,
+                status, total_channels, total_messages,
                 total_attachments
             )
             VALUES (?, ?, ?, CURRENT_TIMESTAMP, 'running', 0, 0, 0)
@@ -51,6 +48,38 @@ class BackupEngine:
         )
 
         try:
+            for role in guild.roles:
+                if role.is_default() or role.managed:
+                    continue
+
+                try:
+                    await self.bot.db.execute(
+                        """
+                        INSERT INTO roles (
+                            backup_id, original_role_id, name,
+                            permissions, colour, hoist,
+                            mentionable, position, managed
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            backup_id,
+                            str(role.id),
+                            role.name,
+                            role.permissions.value,
+                            role.colour.value,
+                            int(role.hoist),
+                            int(role.mentionable),
+                            role.position,
+                            int(role.managed)
+                        )
+                    )
+                    stats["roles"] += 1
+
+                except Exception:
+                    logger.exception("Role backup failed: %s", role.name)
+                    stats["failed"] += 1
+
             category_map = {}
 
             for category in sorted(
@@ -60,10 +89,7 @@ class BackupEngine:
                 cursor = await self.bot.db.execute(
                     """
                     INSERT INTO categories (
-                        backup_id,
-                        original_id,
-                        name,
-                        position
+                        backup_id, original_id, name, position
                     )
                     VALUES (?, ?, ?, ?)
                     """,
@@ -90,14 +116,8 @@ class BackupEngine:
                 cursor = await self.bot.db.execute(
                     """
                     INSERT INTO channels (
-                        backup_id,
-                        original_id,
-                        category_id,
-                        name,
-                        channel_type,
-                        position,
-                        topic,
-                        nsfw
+                        backup_id, original_id, category_id,
+                        name, channel_type, position, topic, nsfw
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
@@ -115,6 +135,45 @@ class BackupEngine:
 
                 channel_record_id = cursor.lastrowid
                 stats["channels"] += 1
+
+                for target, overwrite in channel.overwrites.items():
+                    try:
+                        allow, deny = overwrite.pair()
+
+                        if isinstance(target, discord.Role):
+                            target_type = "role"
+                        elif isinstance(target, discord.Member):
+                            target_type = "member"
+                        else:
+                            continue
+
+                        await self.bot.db.execute(
+                            """
+                            INSERT INTO channel_overwrites (
+                                backup_id, original_channel_id,
+                                target_type, target_original_id,
+                                allow_permissions, deny_permissions
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                backup_id,
+                                str(channel.id),
+                                target_type,
+                                str(target.id),
+                                allow.value,
+                                deny.value
+                            )
+                        )
+
+                        stats["overwrites"] += 1
+
+                    except Exception:
+                        logger.exception(
+                            "Permission backup failed in %s",
+                            channel.name
+                        )
+                        stats["failed"] += 1
 
                 if not isinstance(
                     channel,
@@ -136,10 +195,7 @@ class BackupEngine:
 
                     for attachment in message.attachments:
                         try:
-                            safe_name = Path(
-                                attachment.filename
-                            ).name
-
+                            safe_name = Path(attachment.filename).name
                             filename = (
                                 f"{message.id}_{uuid.uuid4().hex[:8]}_"
                                 f"{safe_name}"
@@ -169,13 +225,9 @@ class BackupEngine:
                             await self.bot.db.execute(
                                 """
                                 INSERT INTO attachments (
-                                    backup_id,
-                                    original_message_id,
-                                    filename,
-                                    local_path,
-                                    content_type,
-                                    size,
-                                    original_url
+                                    backup_id, original_message_id,
+                                    filename, local_path, content_type,
+                                    size, original_url
                                 )
                                 VALUES (?, ?, ?, ?, ?, ?, ?)
                                 """,
@@ -209,28 +261,18 @@ class BackupEngine:
 
                     reference_message_id = None
 
-                    if message.reference:
-                        reference_message_id = (
-                            str(message.reference.message_id)
-                            if message.reference.message_id
-                            else None
+                    if message.reference and message.reference.message_id:
+                        reference_message_id = str(
+                            message.reference.message_id
                         )
 
                     await self.bot.db.execute(
                         """
                         INSERT INTO messages (
-                            backup_id,
-                            channel_id,
-                            original_message_id,
-                            author_id,
-                            author_name,
-                            content,
-                            created_at,
-                            edited_at,
-                            reference_message_id,
-                            attachments,
-                            embeds,
-                            message_type
+                            backup_id, channel_id, original_message_id,
+                            author_id, author_name, content, created_at,
+                            edited_at, reference_message_id, attachments,
+                            embeds, message_type
                         )
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
