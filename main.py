@@ -18,7 +18,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     handlers=[
-        logging.FileHandler("eclipse.log"),
+        logging.FileHandler("eclipse.log", encoding="utf-8"),
         logging.StreamHandler()
     ]
 )
@@ -43,6 +43,7 @@ class EclipseBackup(commands.Bot):
         )
 
         self.db = Database()
+        self.extensions_loaded = False
 
     async def setup_hook(self):
         await self.db.connect()
@@ -50,8 +51,18 @@ class EclipseBackup(commands.Bot):
         logger.info("Database connected successfully")
 
         await self.load_extension("cogs.backup")
+        await self.load_extension("cogs.backup_manager")
 
-        logger.info("Backup extension loaded")
+        logger.info("All extensions loaded")
+
+        self.extensions_loaded = True
+
+        synced = await self.tree.sync()
+
+        logger.info(
+            "Successfully synchronized %s slash commands",
+            len(synced)
+        )
 
     async def on_ready(self):
         logger.info("===================================")
@@ -67,6 +78,12 @@ class EclipseBackup(commands.Bot):
                 name="Server backups | /backup"
             )
         )
+
+    async def on_guild_join(self, guild):
+        logger.info("Joined server: %s (%s)", guild.name, guild.id)
+
+    async def on_guild_remove(self, guild):
+        logger.info("Removed from server: %s (%s)", guild.name, guild.id)
 
     async def close(self):
         logger.info("Shutting down ECLIPSE BACKUP")
@@ -86,6 +103,9 @@ async def main():
 
     except discord.LoginFailure:
         logger.error("Invalid Discord bot token")
+
+    except KeyboardInterrupt:
+        logger.info("Shutdown requested")
 
     except Exception:
         logger.exception("Bot encountered an unexpected error")
