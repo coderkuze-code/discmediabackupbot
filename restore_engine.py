@@ -1,7 +1,6 @@
 
 import json
 import logging
-from pathlib import Path
 
 import discord
 
@@ -22,11 +21,8 @@ class RestoreEngine:
             (backup_id,)
         )
 
-        if not backup:
-            raise ValueError("Backup not found.")
-
-        if backup["status"] != "completed":
-            raise ValueError("This backup is not completed.")
+        if not backup or backup["status"] != "completed":
+            raise ValueError("Completed backup not found.")
 
         backup_path = (BACKUP_DIR / backup_id).resolve()
 
@@ -38,8 +34,9 @@ class RestoreEngine:
 
         cursor = await self.bot.db.execute(
             """
-            INSERT INTO restore_jobs
-            (backup_id, target_guild_id, status, started_at)
+            INSERT INTO restore_jobs (
+                backup_id, target_guild_id, status, started_at
+            )
             VALUES (?, ?, 'running', CURRENT_TIMESTAMP)
             """,
             (backup_id, str(guild.id))
@@ -47,43 +44,68 @@ class RestoreEngine:
 
         job_id = cursor.lastrowid
 
-        categories = await self.bot.db.fetch_all(
-            """
-            SELECT * FROM categories
-            WHERE backup_id = ?
-            ORDER BY position ASC
-            """,
-            (backup_id,)
-        )
-
-        channels = await self.bot.db.fetch_all(
-            """
-            SELECT * FROM channels
-            WHERE backup_id = ?
-            ORDER BY position ASC
-            """,
-            (backup_id,)
-        )
-
-        category_map = {}
-        channel_map = {}
-        message_map = {}
-
         stats = {
+            "roles": 0,
             "categories": 0,
             "channels": 0,
             "messages": 0,
             "attachments": 0,
+            "overwrites": 0,
             "failed": 0,
             "skipped": 0
         }
 
+        role_map = {}
+        category_map = {}
+        channel_map = {}
+        message_map = {}
+
         try:
+            roles = await self.bot.db.fetch_all(
+                """
+                SELECT * FROM roles
+                WHERE backup_id = ?
+                ORDER BY position ASC
+                """,
+                (backup_id,)
+            )
+
+            for role in roles:
+                try:
+                    created = await guild.create_role(
+                        name=role["name"],
+                        permissions=discord.Permissions(
+                            role["permissions"]
+                        ),
+                        colour=discord.Colour(role["colour"]),
+                        hoist=bool(role["hoist"]),
+                        mentionable=bool(role["mentionable"]),
+                        reason=f"ECLIPSE BACKUP restore {backup_id}"
+                    )
+
+                    role_map[str(role["original_role_id"])] = created
+                    stats["roles"] += 1
+
+                except Exception:
+                    logger.exception(
+                        "Could not restore role %s",
+                        role["name"]
+                    )
+                    stats["failed"] += 1
+
+            categories = await self.bot.db.fetch_all(
+                """
+                SELECT * FROM categories
+                WHERE backup_id = ?
+                ORDER BY position ASC
+                """,
+                (backup_id,)
+            )
+
             for category in categories:
                 try:
                     created = await guild.create_category(
                         name=category["name"],
-                        position=category["position"],
                         reason=f"ECLIPSE BACKUP restore {backup_id}"
                     )
 
@@ -97,17 +119,26 @@ class RestoreEngine:
                     )
                     stats["failed"] += 1
 
+            channels = await self.bot.db.fetch_all(
+                """
+                SELECT * FROM channels
+                WHERE backup_id = ?
+                ORDER BY position ASC
+                """,
+                (backup_id,)
+            )
+
             for channel in channels:
                 try:
-                    category_id = channel["category_id"]
-                    category = category_map.get(str(category_id))
+                    category = category_map.get(
+                        str(channel["category_id"])
+                    )
 
                     channel_type = channel["channel_type"]
-                    name = channel["name"]
 
                     if channel_type in ("text", "news"):
                         created = await guild.create_text_channel(
-                            name=name,
+                            name=channel["name"],
                             category=category,
                             topic=channel["topic"],
                             nsfw=bool(channel["nsfw"]),
@@ -116,23 +147,19 @@ class RestoreEngine:
 
                     elif channel_type == "voice":
                         created = await guild.create_voice_channel(
-                            name=name,
+                            name=channel["name"],
                             category=category,
                             reason=f"ECLIPSE BACKUP restore {backup_id}"
                         )
 
                     elif channel_type == "stage_voice":
                         created = await guild.create_stage_channel(
-                            name=name,
+                            name=channel["name"],
                             category=category,
                             reason=f"ECLIPSE BACKUP restore {backup_id}"
                         )
 
                     else:
-                        logger.warning(
-                            "Skipping unsupported channel type: %s",
-                            channel_type
-                        )
                         stats["skipped"] += 1
                         continue
 
@@ -146,17 +173,62 @@ class RestoreEngine:
                     )
                     stats["failed"] += 1
 
+            overwrites = await self.bot.db.fetch_all(
+                """
+                SELECT * FROM channel_overwrites
+                WHERE backup_id = ?
+                """,
+                (backup_id,)
+            )
+
+            for overwrite in overwrites:
+                try:
+                    target_channel = channel_map.get(
+                        str(overwrite["original_channel_id"])
+                    )
+
+                    if not target_channel:
+                        stats["skipped"] += 1
+                        continue
+
+                    if overwrite["target_type"] == "role":
+                        target = role_map.get(
+                            str(overwrite["target_original_id"])
+                        )
+                    else:
+                        target = None
+
+                    if target is None:
+                        stats["skipped"] += 1
+                        continue
+
+                    permissions = discord.PermissionOverwrite.from_pair(
+                        discord.Permissions(
+                            overwrite["allow_permissions"]
+                        ),
+                        discord.Permissions(
+                            overwrite["deny_permissions"]
+                        )
+                    )
+
+                    await target_channel.set_permissions(
+                        target,
+                        overwrite=permissions,
+                        reason=f"ECLIPSE BACKUP restore {backup_id}"
+                    )
+
+                    stats["overwrites"] += 1
+
+                except Exception:
+                    logger.exception("Permission restoration failed")
+                    stats["failed"] += 1
+
             for channel in channels:
-                original_channel_id = str(channel["original_id"])
-                target_channel = channel_map.get(original_channel_id)
+                target_channel = channel_map.get(
+                    str(channel["original_id"])
+                )
 
-                if not target_channel:
-                    continue
-
-                if not isinstance(
-                    target_channel,
-                    discord.TextChannel
-                ):
+                if not isinstance(target_channel, discord.TextChannel):
                     continue
 
                 messages = await self.bot.db.fetch_all(
@@ -170,27 +242,24 @@ class RestoreEngine:
                 )
 
                 for message in messages:
+                    files = []
+
                     try:
                         content = message["content"] or ""
                         author_name = message["author_name"] or "Unknown"
                         created_at = message["created_at"] or "Unknown time"
 
-                        prefix = (
+                        formatted = (
                             f"**{author_name}** "
-                            f"({created_at})\n"
+                            f"({created_at})\n{content}"
                         )
 
-                        formatted = prefix + content
+                        if len(formatted) > 2000:
+                            formatted = formatted[:1990] + "..."
 
                         attachment_data = json.loads(
                             message["attachments"] or "[]"
                         )
-
-                        embed_data = json.loads(
-                            message["embeds"] or "[]"
-                        )
-
-                        files = []
 
                         for attachment in attachment_data:
                             local_path = attachment.get("local_path")
@@ -198,7 +267,9 @@ class RestoreEngine:
                             if not local_path:
                                 continue
 
-                            file_path = (BACKUP_DIR / local_path).resolve()
+                            file_path = (
+                                BACKUP_DIR / local_path
+                            ).resolve()
 
                             if not file_path.is_relative_to(backup_path):
                                 stats["failed"] += 1
@@ -221,6 +292,10 @@ class RestoreEngine:
                             except Exception:
                                 stats["failed"] += 1
 
+                        embed_data = json.loads(
+                            message["embeds"] or "[]"
+                        )
+
                         embeds = []
 
                         for embed in embed_data[:10]:
@@ -240,58 +315,54 @@ class RestoreEngine:
                             )
 
                             if restored_reference:
-                                reference = restored_reference
+                                reference = discord.MessageReference(
+                                    message_id=restored_reference,
+                                    channel_id=target_channel.id,
+                                    guild_id=guild.id,
+                                    fail_if_not_exists=False
+                                )
 
-                        try:
-                            if len(formatted) > 2000:
-                                formatted = formatted[:1990] + "..."
+                        sent = await target_channel.send(
+                            content=formatted or "[Empty message]",
+                            files=files[:10],
+                            embeds=embeds,
+                            reference=reference,
+                            mention_author=False,
+                            allowed_mentions=discord.AllowedMentions.none()
+                        )
 
-                            sent = await target_channel.send(
-                                content=formatted or "[Empty message]",
-                                files=files[:10],
-                                embeds=embeds,
-                                reference=reference,
-                                mention_author=False,
-                                allowed_mentions=discord.AllowedMentions.none()
-                            )
+                        message_map[
+                            str(message["original_message_id"])
+                        ] = sent.id
 
-                            message_map[
-                                str(message["original_message_id"])
-                            ] = sent.id
+                        stats["messages"] += 1
+                        stats["attachments"] += min(len(files), 10)
 
-                            stats["messages"] += 1
-                            stats["attachments"] += min(len(files), 10)
+                        for extra_file in files[10:]:
+                            try:
+                                await target_channel.send(
+                                    content="Additional attachment from the archived message.",
+                                    file=extra_file,
+                                    allowed_mentions=discord.AllowedMentions.none()
+                                )
+                                stats["attachments"] += 1
 
-                            for extra_file in files[10:]:
-                                try:
-                                    extra_sent = await target_channel.send(
-                                        content=(
-                                            f"Additional attachment from "
-                                            f"{author_name}'s message"
-                                        ),
-                                        file=extra_file,
-                                        allowed_mentions=discord.AllowedMentions.none()
-                                    )
-                                    stats["attachments"] += 1
-                                except Exception:
-                                    stats["failed"] += 1
-                                finally:
-                                    extra_file.close()
+                            except Exception:
+                                stats["failed"] += 1
 
-                        except Exception:
-                            logger.exception(
-                                "Could not restore message %s",
-                                message["original_message_id"]
-                            )
-                            stats["failed"] += 1
-
-                        finally:
-                            for file in files[:10]:
-                                file.close()
+                            finally:
+                                extra_file.close()
 
                     except Exception:
-                        logger.exception("Message restoration error")
+                        logger.exception(
+                            "Message restoration failed: %s",
+                            message["original_message_id"]
+                        )
                         stats["failed"] += 1
+
+                    finally:
+                        for file in files[:10]:
+                            file.close()
 
             await self.bot.db.execute(
                 """
@@ -306,6 +377,8 @@ class RestoreEngine:
             return stats
 
         except Exception:
+            logger.exception("Restore engine failed")
+
             await self.bot.db.execute(
                 """
                 UPDATE restore_jobs
@@ -315,4 +388,5 @@ class RestoreEngine:
                 """,
                 (job_id,)
             )
+
             raise
