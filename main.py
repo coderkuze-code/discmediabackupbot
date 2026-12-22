@@ -42,10 +42,9 @@ class EclipseBackup(commands.Bot):
         await self.db.connect()
         logger.info("Database connected")
 
-        await self.load_extension("cogs.backup")
-        await self.load_extension("cogs.restore")
+        await self.load_extension("cogs.backup_commands")
 
-        logger.info("Backup and restore extensions loaded")
+        logger.info("Backup commands loaded")
 
         synced = await self.tree.sync()
         logger.info("Synced %s slash commands", len(synced))
@@ -76,10 +75,13 @@ async def main():
 
     try:
         await bot.start(DISCORD_TOKEN)
+
     except discord.LoginFailure:
         logger.error("Invalid Discord token")
+
     except Exception:
         logger.exception("Application error")
+
     finally:
         if not bot.is_closed():
             await bot.close()
