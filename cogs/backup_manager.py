@@ -1,99 +1,44 @@
 
 import shutil
-import discord
+import logging
 
-from discord import app_commands
-from discord.ext import commands
+from pathlib import Path
 
 from config import BACKUP_DIR
 
 
-class BackupManager(commands.Cog):
+logger = logging.getLogger("ECLIPSE_BACKUP")
 
-    def __init__(self, bot):
-        self.bot = bot
 
-    backup_group = app_commands.Group(
-        name="backup",
-        description="Manage server backups"
-    )
+class BackupManager:
 
-    @backup_group.command(
-        name="list",
-        description="List available server backups"
-    )
-    @app_commands.guild_only()
-    async def list_backups(self, interaction: discord.Interaction):
+    def __init__(self, database):
+        self.db = database
 
-        if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message(
-                "Administrator permissions required.",
-                ephemeral=True
+    async def list_backups(self, guild_id=None):
+
+        if guild_id is None:
+            return await self.db.fetch_all(
+                """
+                SELECT *
+                FROM backups
+                ORDER BY created_at DESC
+                """
             )
-            return
 
-        rows = await self.bot.db.fetch_all(
+        return await self.db.fetch_all(
             """
-            SELECT backup_id, guild_name, created_at,
-                   status, total_channels, total_messages,
-                   total_attachments
+            SELECT *
             FROM backups
+            WHERE guild_id = ?
             ORDER BY created_at DESC
-            """
+            """,
+            (str(guild_id),)
         )
 
-        if not rows:
-            await interaction.response.send_message(
-                "No backups found.",
-                ephemeral=True
-            )
-            return
+    async def get_backup(self, backup_id):
 
-        embed = discord.Embed(
-            title="ECLIPSE BACKUP | Backup Library",
-            color=discord.Color.blurple()
-        )
-
-        for row in rows[:15]:
-            embed.add_field(
-                name=row["guild_name"],
-                value=(
-                    f"ID: `{row['backup_id']}`\n"
-                    f"Status: `{row['status']}`\n"
-                    f"Channels: `{row['total_channels']}`\n"
-                    f"Messages: `{row['total_messages']}`\n"
-                    f"Attachments: `{row['total_attachments']}`"
-                ),
-                inline=False
-            )
-
-        await interaction.response.send_message(
-            embed=embed,
-            ephemeral=True
-        )
-
-    @backup_group.command(
-        name="info",
-        description="View information about a backup"
-    )
-    @app_commands.guild_only()
-    @app_commands.describe(
-        backup_id="The ID of the backup"
-    )
-    async def backup_info(
-        self,
-        interaction: discord.Interaction,
-        backup_id: str
-    ):
-
-        if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message(
-                "Administrator permissions required.",
-                ephemeral=True
-            )
-            return
-
-        row = await self.bot.db.fetch_one(
+        return await self.db.fetch_one(
             """
             SELECT *
             FROM backups
@@ -102,96 +47,73 @@ class BackupManager(commands.Cog):
             (backup_id,)
         )
 
-        if not row:
-            await interaction.response.send_message(
-                "Backup not found.",
-                ephemeral=True
-            )
-            return
+    async def get_backup_statistics(self, backup_id):
 
-        embed = discord.Embed(
-            title="Backup Information",
-            color=discord.Color.blurple()
-        )
+        backup = await self.get_backup(backup_id)
 
-        embed.add_field(name="Backup ID", value=row["backup_id"])
-        embed.add_field(name="Server", value=row["guild_name"])
-        embed.add_field(name="Status", value=row["status"])
-        embed.add_field(
-            name="Created",
-            value=row["created_at"],
-            inline=False
-        )
-        embed.add_field(
-            name="Channels",
-            value=str(row["total_channels"])
-        )
-        embed.add_field(
-            name="Messages",
-            value=str(row["total_messages"])
-        )
-        embed.add_field(
-            name="Attachments",
-            value=str(row["total_attachments"])
-        )
+        if not backup:
+            return None
 
-        await interaction.response.send_message(
-            embed=embed,
-            ephemeral=True
-        )
-
-    @backup_group.command(
-        name="delete",
-        description="Delete a backup and its media"
-    )
-    @app_commands.guild_only()
-    @app_commands.describe(
-        backup_id="The ID of the backup to delete"
-    )
-    async def delete_backup(
-        self,
-        interaction: discord.Interaction,
-        backup_id: str
-    ):
-
-        if not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message(
-                "Administrator permissions required.",
-                ephemeral=True
-            )
-            return
-
-        row = await self.bot.db.fetch_one(
+        channels = await self.db.fetch_one(
             """
-            SELECT backup_id
-            FROM backups
+            SELECT COUNT(*) AS total
+            FROM channels
             WHERE backup_id = ?
             """,
             (backup_id,)
         )
 
-        if not row:
-            await interaction.response.send_message(
-                "Backup not found.",
-                ephemeral=True
-            )
-            return
-
-        backup_path = BACKUP_DIR / backup_id
-
-        await self.bot.db.execute(
-            "DELETE FROM backups WHERE backup_id = ?",
+        messages = await self.db.fetch_one(
+            """
+            SELECT COUNT(*) AS total
+            FROM messages
+            WHERE backup_id = ?
+            """,
             (backup_id,)
         )
 
-        if backup_path.exists():
-            shutil.rmtree(backup_path)
-
-        await interaction.response.send_message(
-            f"Backup `{backup_id}` and its stored media were deleted.",
-            ephemeral=True
+        attachments = await self.db.fetch_one(
+            """
+            SELECT COUNT(*) AS total
+            FROM attachments
+            WHERE backup_id = ?
+            """,
+            (backup_id,)
         )
 
+        return {
+            "backup": backup,
+            "channels": channels["total"],
+            "messages": messages["total"],
+            "attachments": attachments["total"]
+        }
 
-async def setup(bot):
-    await bot.add_cog(BackupManager(bot))
+    async def delete_backup(self, backup_id):
+
+        backup = await self.get_backup(backup_id)
+
+        if not backup:
+            return False
+
+        if backup["status"] == "running":
+            raise ValueError("Cannot delete a running backup.")
+
+        backup_path = BACKUP_DIR / backup_id
+
+        if backup_path.exists():
+            if backup_path.resolve().parent != BACKUP_DIR.resolve():
+                raise ValueError("Invalid backup directory.")
+
+            shutil.rmtree(backup_path)
+
+        await self.db.execute(
+            """
+            DELETE FROM backups
+            WHERE backup_id = ?
+            """,
+            (backup_id,)
+        )
+
+        logger.info("Deleted backup: %s", backup_id)
+
+        return True
